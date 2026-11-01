@@ -1,0 +1,73 @@
+rules_version = '2';
+// Clody Firestore 보안 규칙
+// Firebase 콘솔 → Firestore Database → 규칙(Rules) 탭에 전체를 붙여 넣고 "게시"하세요.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function me() { return request.auth.uid; }
+    function changedOnly(keys) { return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys); }
+
+    // 사용자 닉네임: 누구나 읽고, 본인 것만 수정
+    match /users/{userId} {
+      allow read: if signedIn();
+      allow create, update: if signedIn() && me() == userId
+        && request.resource.data.nickname is string
+        && request.resource.data.nickname.size() >= 2
+        && request.resource.data.nickname.size() <= 12;
+      allow delete: if false;
+    }
+
+    // 의류(Listing): 소유자만 등록·수정·삭제
+    // 예외: 대여자가 승인된 신청을 취소할 때는 locks(예약 잠금)만 바꿀 수 있음
+    match /listings/{id} {
+      allow read: if signedIn();
+      allow create: if signedIn()
+        && request.resource.data.ownerId == me()
+        && request.resource.data.status == 'active'
+        && request.resource.data.price is int
+        && request.resource.data.price >= 1000
+        && request.resource.data.price <= 100000
+        && request.resource.data.locks.size() == 0;
+      allow update: if signedIn() && (
+        (resource.data.ownerId == me() && request.resource.data.ownerId == me())
+        || changedOnly(['locks', 'updatedAt'])
+      );
+      allow delete: if signedIn() && resource.data.ownerId == me() && resource.data.locks.size() == 0;
+    }
+
+    // 상태 사진: 소유자만 쓰기
+    match /listingPhotos/{id} {
+      allow read: if signedIn();
+      allow create, update: if signedIn() && request.resource.data.ownerId == me();
+      allow delete: if signedIn() && resource.data.ownerId == me();
+    }
+
+    // 대여 신청(RentalRequest): 당사자(대여자·소유자)만 읽기
+    match /rentals/{id} {
+      allow read: if signedIn()
+        && (resource == null || resource.data.borrowerId == me() || resource.data.ownerId == me());
+
+      // 신청 생성: 본인이 대여자, 승인 대기 상태, 금액은 의류 가격 기준으로 서버에서 다시 검증
+      allow create: if signedIn()
+        && request.resource.data.borrowerId == me()
+        && request.resource.data.status == 'pending'
+        && request.resource.data.ownerId != me()
+        && request.resource.data.ownerId == get(/databases/$(database)/documents/listings/$(request.resource.data.itemId)).data.ownerId
+        && request.resource.data.days is int
+        && request.resource.data.days >= 1
+        && request.resource.data.days <= 14
+        && request.resource.data.rentFee == get(/databases/$(database)/documents/listings/$(request.resource.data.itemId)).data.price * request.resource.data.days
+        && request.resource.data.serviceFee == 8000
+        && request.resource.data.total == request.resource.data.rentFee + request.resource.data.serviceFee;
+
+      // 상태 변경: 당사자만, status·history·updatedAt 외에는 못 바꿈
+      allow update: if signedIn()
+        && (resource.data.borrowerId == me() || resource.data.ownerId == me())
+        && changedOnly(['status', 'history', 'updatedAt']);
+
+      // 거래 기록은 지우지 않음 (추적성)
+      allow delete: if false;
+    }
+  }
+}
